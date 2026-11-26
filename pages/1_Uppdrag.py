@@ -5,8 +5,13 @@ from datetime import date, datetime
 from pathlib import Path
 
 import streamlit as st
+from dotenv import load_dotenv
+
+from matcher import extract_assignment_fields, fetch_url_text
 
 st.set_page_config(page_title="Uppdrag", page_icon="📁", layout="wide")
+# Same as app.py: needed when this page is opened directly (local dev).
+load_dotenv(override=True)
 
 # Consultants selectable in the form. There is no default consultant: new
 # assignments start with none selected. Includes individuals carried over from the historik-sokta-uppdrag import so they
@@ -404,7 +409,16 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
 
         customer = st.text_input("Kund", value=assignment.get("customer", ""))
         broker = st.text_input("Förmedlare", value=assignment.get("broker", ""))
-        url = st.text_input("Uppdragets URL", value=assignment.get("url", ""))
+        if is_new:
+            col_url, col_populate = st.columns([4, 1], vertical_alignment="bottom")
+            url = col_url.text_input("Uppdragets URL", value=assignment.get("url", ""))
+            populate_clicked = col_populate.form_submit_button("🔎 Populera uppdrag", use_container_width=True)
+        else:
+            url = st.text_input("Uppdragets URL", value=assignment.get("url", ""))
+            populate_clicked = False
+        populate_msg = st.session_state.pop("populate_msg", None)
+        if populate_msg:
+            getattr(st, populate_msg[0])(populate_msg[1])
         saved_url = _normalize_url(assignment.get("url", ""))
         if saved_url:
             st.markdown(
@@ -456,7 +470,7 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
                 st.session_state.pop("confirm_delete", None)
                 st.rerun()
 
-    if add_consultant_clicked:
+    def _stash_draft() -> None:
         # Keep everything already filled in across the rerun.
         st.session_state["form_draft"] = {
             **assignment,
@@ -473,6 +487,44 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
             "contact_email": contact_email,
             "price": int(price) if price else None,
         }
+
+    if populate_clicked:
+        _stash_draft()
+        target = _normalize_url(url)
+        if not target:
+            st.session_state["populate_msg"] = ("error", "Ange uppdragets URL först.")
+        else:
+            try:
+                with st.spinner("Hämtar och läser uppdraget..."):
+                    found = extract_assignment_fields(fetch_url_text(target))
+            except Exception as e:  # network, HTTP or OpenAI errors
+                st.session_state["populate_msg"] = ("error", f"Kunde inte hämta uppdraget: {e}")
+            else:
+                if found:
+                    # Only fields the page had information for are overwritten.
+                    st.session_state["form_draft"].update(found)
+                    labels = {
+                        "name": "Uppdragsnamn",
+                        "broker": "Förmedlare",
+                        "description": "Uppdragsbeskrivning",
+                        "contact_person": "Kontaktperson",
+                        "contact_phone": "Telefon",
+                        "contact_email": "E-post",
+                    }
+                    filled = ", ".join(labels[k] for k in labels if k in found)
+                    st.session_state["populate_msg"] = (
+                        "success",
+                        f"Ifyllt från sidan: {filled}. Kontrollera innan du sparar.",
+                    )
+                else:
+                    st.session_state["populate_msg"] = (
+                        "warning",
+                        "Hittade ingen uppdragsinformation på sidan (den kan kräva inloggning).",
+                    )
+        st.rerun()
+
+    if add_consultant_clicked:
+        _stash_draft()
         candidate = new_consultant.strip()
         if not candidate:
             st.session_state["consultant_msg"] = ("error", "Ange ett namn på konsulten.")
@@ -631,11 +683,15 @@ assignments_sorted = sorted(
 st.write("Klicka på ett uppdragsnamn för att redigera.")
 
 COL_WIDTHS = [2, 1, 1.5, 1, 1.5, 1.5, 2, 1.5, 1.2, 1.8, 1]
-# Columns with a fixed value set get a dropdown filter; status gets a
-# multiselect (defaulting to the active statuses); the rest get free-text
-# substring filtering.
-SELECT_FILTERS = {"consultant": CONSULTANTS}
-MULTI_FILTERS = {"status": STATUSES}
+# Consultant and status get a multiselect (status defaults to the active
+# statuses, consultant to everyone); the rest get free-text substring filtering.
+# Free-text consultant values on historical records (e.g. several people) are
+# offered after the regular consultants.
+_other_consultants = sorted(
+    {str(a.get("consultant") or "").strip() for a in assignments} - set(CONSULTANTS) - {""},
+    key=str.lower,
+)
+MULTI_FILTERS = {"consultant": CONSULTANTS + _other_consultants, "status": STATUSES}
 STATUS_DEFAULT = ["Öppen", "Intervju"]
 
 # Seed the status multiselect once so we can both render its popover label and
@@ -674,13 +730,6 @@ for col, key in zip(header_cols, LIST_COLUMNS):
                 key=f"filter_{key}",
                 label_visibility="collapsed",
             )
-    elif key in SELECT_FILTERS:
-        filters[key] = col.selectbox(
-            COLUMN_LABELS[key],
-            ["Alla"] + SELECT_FILTERS[key],
-            key=f"filter_{key}",
-            label_visibility="collapsed",
-        )
     else:
         filters[key] = col.text_input(
             COLUMN_LABELS[key],
@@ -694,11 +743,8 @@ def _matches_filters(a: dict) -> bool:
     for key, val in filters.items():
         cell = str(a.get(key) if a.get(key) is not None else "")
         if key in MULTI_FILTERS:
-            # Empty selection = no filtering (show all statuses)
+            # Empty selection = no filtering (show all)
             if val and cell not in val:
-                return False
-        elif key in SELECT_FILTERS:
-            if val and val != "Alla" and cell != val:
                 return False
         elif val and val.lower() not in cell.lower():
             return False
