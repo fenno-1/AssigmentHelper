@@ -8,12 +8,12 @@ import streamlit as st
 
 st.set_page_config(page_title="Uppdrag", page_icon="📁", layout="wide")
 
-# Active consultants first (index 0 is the default for new/unknown assignments),
-# then individuals carried over from the historik-sokta-uppdrag import so they
+# Consultants selectable in the form. There is no default consultant: new
+# assignments start with none selected. Includes individuals carried over from the historik-sokta-uppdrag import so they
 # stay selectable. Multi-person / unknown historical values are left as free
-# text on those records and intentionally not listed here.
-CONSULTANTS = [
-    "Manuel Kandala",
+# text on those records and intentionally not listed here. Consultants added
+# through the UI are appended to this list at runtime, see load_consultants().
+BASE_CONSULTANTS = [
     "Mia Aspberg",
     "Magnus Sörin",
     "Alexis",
@@ -36,9 +36,8 @@ CONSULTANTS = [
 STATUSES = ["Öppen", "Intervju", "Pausad", "Vunnen", "Förlorad", "Avböjd"]
 
 # Short-name → canonical mapping used by the Excel importer so that a row with
-# "Manuel" resolves to "Manuel Kandala", etc. Add more aliases here as needed.
+# "Mia" resolves to "Mia Aspberg", etc. Add more aliases here as needed.
 CONSULTANT_ALIASES = {
-    "manuel": "Manuel Kandala",
     "mia": "Mia Aspberg",
     "magnus": "Magnus Sörin",
 }
@@ -62,6 +61,9 @@ EXCEL_COMMENT_COL = "Kommentar"
 # at persistent storage like /home/data/assignments.json. Defaults to the
 # repo-relative file for local development.
 DATA_FILE = Path(os.environ.get("ASSIGNMENTS_PATH", str(Path(__file__).parent.parent / "assignments.json")))
+# Consultants added from the UI live beside the assignments file so they land on
+# the same (possibly persistent) storage as the rest of the data.
+CONSULTANTS_FILE = Path(os.environ.get("CONSULTANTS_PATH", str(DATA_FILE.parent / "consultants.json")))
 
 LIST_COLUMNS = [
     "name",
@@ -105,20 +107,58 @@ def save_assignments(assignments: list[dict]) -> None:
         json.dump(assignments, f, ensure_ascii=False, indent=2)
 
 
+def _load_extra_consultants() -> list[str]:
+    """Consultant names added through the UI. A missing or unreadable file is
+    treated as 'none added yet' so the page still renders."""
+    if not CONSULTANTS_FILE.exists():
+        return []
+    try:
+        with open(CONSULTANTS_FILE, encoding="utf-8") as f:
+            return [str(n).strip() for n in json.load(f) if str(n).strip()]
+    except (json.JSONDecodeError, OSError, TypeError):
+        return []
+
+
+def load_consultants() -> list[str]:
+    """BASE_CONSULTANTS followed by UI-added names, case-insensitively deduped.
+    The base order is kept."""
+    result = list(BASE_CONSULTANTS)
+    seen = {c.lower() for c in result}
+    for name in _load_extra_consultants():
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            result.append(name)
+    return result
+
+
+def add_consultant(name: str) -> None:
+    extra = _load_extra_consultants()
+    extra.append(name)
+    CONSULTANTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(CONSULTANTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(extra, f, ensure_ascii=False, indent=2)
+
+
+# Rebuilt on every rerun, so a newly added consultant shows up immediately.
+CONSULTANTS = load_consultants()
+
+
 def _normalize_consultant(value) -> str:
-    """Map a raw consultant value (e.g. 'Manuel') to the canonical full name.
-    Falls back to the first configured consultant for unknown / empty values."""
+    """Map a raw consultant value (e.g. 'Mia') to the canonical full name.
+    Unknown values are kept verbatim and empty values stay empty: there is no
+    default consultant."""
     if value is None:
-        return CONSULTANTS[0]
-    key = str(value).strip().lower()
+        return ""
+    raw = str(value).strip()
+    key = raw.lower()
     if not key:
-        return CONSULTANTS[0]
+        return ""
     if key in CONSULTANT_ALIASES:
         return CONSULTANT_ALIASES[key]
     for full in CONSULTANTS:
         if key == full.lower():
             return full
-    return CONSULTANTS[0]
+    return raw
 
 
 def _excel_date_to_iso(value) -> str:
@@ -308,7 +348,7 @@ def empty_assignment() -> dict:
         "id": str(uuid.uuid4()),
         "name": "",
         "date": str(date.today()),
-        "consultant": CONSULTANTS[0],
+        "consultant": "",
         "status": "Öppen",
         "customer": "",
         "broker": "",
@@ -328,8 +368,36 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
         name = st.text_input("Uppdragsnamn *", value=assignment.get("name", ""))
         date_val = st.text_input("Datum (YYYY-MM-DD)", value=assignment.get("date", str(date.today())))
 
-        consultant_idx = CONSULTANTS.index(assignment["consultant"]) if assignment.get("consultant") in CONSULTANTS else 0
-        consultant = st.selectbox("Konsult *", CONSULTANTS, index=consultant_idx)
+        # A consultant added via the popover below is written back into the draft,
+        # so it is preselected here on the rerun that follows.
+        # Nothing is preselected for a new assignment. A historical free-text value
+        # (e.g. several people) is offered as an option so editing keeps it.
+        selected_consultant = assignment.get("consultant") or ""
+        consultant_options = list(CONSULTANTS)
+        if selected_consultant and selected_consultant not in consultant_options:
+            consultant_options.append(selected_consultant)
+        consultant_idx = consultant_options.index(selected_consultant) if selected_consultant else None
+
+        col_consultant, col_add = st.columns([4, 1], vertical_alignment="bottom")
+        consultant = col_consultant.selectbox(
+            "Konsult *", consultant_options, index=consultant_idx, placeholder="Välj konsult"
+        )
+        # Inside the form, so this has to be a second submit button rather than a
+        # plain one. The typed-in field values are stashed as a draft before the
+        # rerun so nothing entered so far is lost.
+        with col_add.popover("➕ Ny konsult", use_container_width=True):
+            # The key rotates after a successful add so the field comes back empty
+            # (a widget's own state can't be reset from the run that created it).
+            new_consultant = st.text_input(
+                "Namn på ny konsult",
+                placeholder="Förnamn Efternamn",
+                key=f"new_consultant_{st.session_state.get('consultant_field_nonce', 0)}",
+            )
+            add_consultant_clicked = st.form_submit_button("Lägg till konsult")
+
+        consultant_msg = st.session_state.pop("consultant_msg", None)
+        if consultant_msg:
+            getattr(st, consultant_msg[0])(consultant_msg[1])
 
         status_idx = STATUSES.index(assignment["status"]) if assignment.get("status") in STATUSES else 0
         status = st.selectbox("Status", STATUSES, index=status_idx)
@@ -381,16 +449,47 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
                 delete_assignment(assignment["id"])
                 st.session_state.pop("editing_id", None)
                 st.session_state.pop("confirm_delete", None)
+                st.session_state.pop("form_draft", None)
                 st.success("Uppdraget togs bort.")
                 st.rerun()
             if col_no.button("Avbryt", key="confirm_delete_no"):
                 st.session_state.pop("confirm_delete", None)
                 st.rerun()
 
+    if add_consultant_clicked:
+        # Keep everything already filled in across the rerun.
+        st.session_state["form_draft"] = {
+            **assignment,
+            "name": name,
+            "date": date_val,
+            "consultant": consultant,
+            "status": status,
+            "customer": customer,
+            "broker": broker,
+            "url": url,
+            "description": description,
+            "contact_person": contact_person,
+            "contact_phone": contact_phone,
+            "contact_email": contact_email,
+            "price": int(price) if price else None,
+        }
+        candidate = new_consultant.strip()
+        if not candidate:
+            st.session_state["consultant_msg"] = ("error", "Ange ett namn på konsulten.")
+        elif any(candidate.lower() == c.lower() for c in CONSULTANTS):
+            st.session_state["consultant_msg"] = ("warning", f"'{candidate}' finns redan i listan.")
+        else:
+            add_consultant(candidate)
+            st.session_state["consultant_field_nonce"] = st.session_state.get("consultant_field_nonce", 0) + 1
+            st.session_state["form_draft"]["consultant"] = candidate
+            st.session_state["consultant_msg"] = ("success", f"'{candidate}' lades till.")
+        st.rerun()
+
     if cancelled:
         st.session_state.pop("confirm_delete", None)
         st.session_state.pop("editing_id", None)
         st.session_state.pop("creating", None)
+        st.session_state.pop("form_draft", None)
         st.rerun()
 
     if submitted:
@@ -427,6 +526,7 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
         st.session_state.pop("editing_id", None)
         st.session_state.pop("creating", None)
         st.session_state.pop("confirm_delete", None)
+        st.session_state.pop("form_draft", None)
         st.success("Sparat!")
         st.rerun()
 
@@ -440,16 +540,23 @@ if "editing_id" not in st.session_state:
 if "creating" not in st.session_state:
     st.session_state["creating"] = False
 
-# Show form when creating or editing
+# A draft holds the unsaved field values from before the form re-rendered itself
+# (adding a consultant). It stays in session_state until the form is closed —
+# it is what the inputs are seeded from on every rerun. Cleared on save/cancel/
+# delete and when a form is opened from the list.
+draft = st.session_state.get("form_draft")
+
 if st.session_state["creating"]:
-    assignment_form(empty_assignment(), is_new=True)
+    assignment_form(draft or empty_assignment(), is_new=True)
     st.stop()
 
 if st.session_state["editing_id"]:
     assignments = load_assignments()
     match = next((a for a in assignments if a["id"] == st.session_state["editing_id"]), None)
     if match:
-        assignment_form(match, is_new=False)
+        if draft and draft.get("id") != match["id"]:
+            draft = None
+        assignment_form(draft or match, is_new=False)
         st.stop()
     else:
         st.session_state["editing_id"] = None
@@ -459,7 +566,7 @@ col_title, col_btn = st.columns([6, 1])
 col_btn.button(
     "Nytt uppdrag",
     type="primary",
-    on_click=lambda: st.session_state.update({"creating": True}),
+    on_click=lambda: st.session_state.update({"creating": True, "form_draft": None}),
 )
 
 # --- Excel import ---
@@ -620,6 +727,7 @@ for assignment in filtered:
     # Name as a button to trigger edit
     if row_cols[0].button(assignment.get("name", "(inget namn)"), key=f"edit_{assignment['id']}"):
         st.session_state["editing_id"] = assignment["id"]
+        st.session_state.pop("form_draft", None)
         st.rerun()
 
     row_cols[1].write(assignment.get("date", ""))
