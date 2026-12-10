@@ -808,9 +808,14 @@ def _open_detail(assignment_id: str | None) -> None:
 
 
 def _on_table_select(table_key: str) -> None:
-    rows = st.session_state[table_key].selection.rows
+    """A click on a row's checkbox or on any cell opens that assignment. An
+    empty selection (deselecting, or the browser resetting it when the user
+    sorts) leaves the panel open; it is closed with its ✕ button."""
+    selection = st.session_state[table_key].selection
     ids = st.session_state.get("_row_ids", [])
-    _open_detail(ids[rows[0]] if rows and rows[0] < len(ids) else None)
+    positions = list(selection.rows) + [cell[0] for cell in selection.cells]
+    if positions and positions[0] < len(ids):
+        _open_detail(ids[positions[0]])
 
 
 def _close_detail() -> None:
@@ -1118,7 +1123,7 @@ else:
     list_area, detail_area = st.container(), None
 
 with list_area:
-    st.caption(f"{len(filtered)} av {len(assignments)} uppdrag · klicka på en rad för att öppna den")
+    st.caption(f"{len(filtered)} av {len(assignments)} uppdrag · klicka på ett uppdrag för att se mer")
     if not assignments:
         st.info("Inga uppdrag registrerade ännu. Klicka på 'Nytt uppdrag' för att börja.")
     elif not filtered:
@@ -1157,7 +1162,7 @@ with list_area:
             df,
             key=table_key,
             on_select=lambda: _on_table_select(table_key),
-            selection_mode="single-row",
+            selection_mode=["single-row", "single-cell"],
             hide_index=True,
             width="stretch",
             height=min(35 * (len(df) + 1) + 3, 740),
