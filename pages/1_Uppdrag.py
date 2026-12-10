@@ -483,6 +483,64 @@ def _search_text(a: dict) -> str:
     return " ".join(parts).lower()
 
 
+def _parse_iso_date(value: str) -> date | None:
+    try:
+        return date.fromisoformat(value.strip())
+    except (AttributeError, ValueError):
+        return None
+
+
+def render_kpis(assignments: list[dict]) -> None:
+    """Headline numbers over all assignments, independent of the filters."""
+    year_start = f"{date.today().year}-01-01"
+    this_year = [a for a in assignments if str(a.get("date") or "") >= year_start]
+    won = sum(1 for a in this_year if a.get("status") == "Vunnen")
+    lost = sum(1 for a in this_year if a.get("status") == "Förlorad")
+    status_counts = Counter(a.get("status") for a in assignments)
+    cols = st.columns(4)
+    cols[0].metric("Aktiva uppdrag", status_counts["Öppen"] + status_counts["Intervju"], border=True,
+                   help="Status Öppen eller Intervju")
+    cols[1].metric("I intervju", status_counts["Intervju"], border=True)
+    cols[2].metric(f"Vunna {date.today().year}", won, border=True)
+    cols[3].metric(
+        f"Vinstandel {date.today().year}",
+        f"{round(100 * won / (won + lost))} %" if won + lost else "–",
+        border=True,
+        help="Vunna / (vunna + förlorade) bland uppdrag daterade i år",
+    )
+
+
+@st.dialog("Importera från Excel", width="large")
+def import_dialog() -> None:
+    st.caption(
+        "Förväntade kolumner: " + ", ".join(list(EXCEL_COLUMN_MAP.keys()) + [EXCEL_COMMENT_COL]) + "."
+    )
+    uploaded = st.file_uploader("Välj .xlsx-fil", type=["xlsx"], key="import_xlsx")
+    if uploaded is None:
+        return
+    signature = (uploaded.name, uploaded.size)
+    if st.session_state.get("last_imported_signature") == signature:
+        st.info(
+            f"'{uploaded.name}' har redan importerats i denna session. "
+            "Ta bort filen ovan för att importera igen."
+        )
+        return
+    parsed, warnings = parse_excel(uploaded)
+    for w in warnings:
+        st.warning(w)
+    if not parsed:
+        return
+    st.write(f"**Förhandsgranskning – {len(parsed)} uppdrag att importera:**")
+    preview = [{COLUMN_LABELS[k]: a[k] for k in LIST_COLUMNS} for a in parsed]
+    st.dataframe(preview, width="stretch", hide_index=True)
+    if st.button(f"Importera {len(parsed)} uppdrag", type="primary", key="confirm_import"):
+        existing = load_assignments()
+        save_assignments(existing + parsed)
+        st.session_state["last_imported_signature"] = signature
+        flash(f"Importerade {len(parsed)} uppdrag.")
+        st.rerun()
+
+
 def _period_cutoff(period: str | None) -> str:
     value = PERIODS.get(period or "Alla")
     if value is None:
@@ -505,7 +563,19 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
             st.subheader("Nytt uppdrag")
 
         name = st.text_input("Uppdragsnamn *", value=assignment.get("name", ""))
-        date_val = st.text_input("Datum (YYYY-MM-DD)", value=assignment.get("date", str(date.today())))
+
+        col_date, col_status = st.columns(2)
+        raw_date = str(assignment.get("date") or "").strip()
+        parsed_date = _parse_iso_date(raw_date)
+        if parsed_date is not None or not raw_date:
+            picked = col_date.date_input("Datum", value=parsed_date or date.today(), format="YYYY-MM-DD")
+            date_val = picked.isoformat() if picked else ""
+        else:
+            # Historical value that isn't a date (e.g. "Q2 2024"): keep it editable
+            # as text instead of silently replacing it.
+            date_val = col_date.text_input("Datum", value=raw_date, help="Värdet är inget giltigt datum (YYYY-MM-DD).")
+        status_idx = STATUSES.index(assignment["status"]) if assignment.get("status") in STATUSES else 0
+        status = col_status.selectbox("Status", STATUSES, index=status_idx, format_func=status_label)
 
         # A consultant added via the popover below is written back into the draft,
         # so it is preselected here on the rerun that follows.
@@ -538,11 +608,20 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
         if consultant_msg:
             getattr(st, consultant_msg[0])(consultant_msg[1])
 
-        status_idx = STATUSES.index(assignment["status"]) if assignment.get("status") in STATUSES else 0
-        status = st.selectbox("Status", STATUSES, index=status_idx, format_func=status_label)
+        col_customer, col_broker = st.columns(2)
+        customer = col_customer.text_input("Kund", value=assignment.get("customer", ""))
+        broker = col_broker.text_input("Förmedlare", value=assignment.get("broker", ""))
 
-        customer = st.text_input("Kund", value=assignment.get("customer", ""))
-        broker = st.text_input("Förmedlare", value=assignment.get("broker", ""))
+        # value=None leaves the field empty, so "no price" and 0 kr/h stay distinct.
+        price_val = assignment.get("price")
+        price = st.number_input(
+            "Pris (kr/h)",
+            min_value=0,
+            step=25,
+            value=int(price_val) if price_val is not None else None,
+            placeholder="Inget pris angivet",
+        )
+
         if is_new:
             col_url, col_populate = st.columns([3, 2], vertical_alignment="bottom")
             url = col_url.text_input("Uppdragets URL", value=assignment.get("url", ""))
@@ -560,17 +639,11 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
             help="Fritext. Fyll i manuellt när uppdraget saknar URL.",
         )
 
+        st.markdown("**Kontakt**")
         contact_person = st.text_input("Kontaktperson", value=assignment.get("contact_person", ""))
-        contact_phone = st.text_input("Telefon", value=assignment.get("contact_phone", ""))
-        contact_email = st.text_input("E-post", value=assignment.get("contact_email", ""))
-
-        price_val = assignment.get("price")
-        price = st.number_input(
-            "Pris (kr/h)",
-            min_value=0,
-            step=25,
-            value=int(price_val) if price_val is not None else 0,
-        )
+        col_phone, col_email = st.columns(2)
+        contact_phone = col_phone.text_input("Telefon", value=assignment.get("contact_phone", ""))
+        contact_email = col_email.text_input("E-post", value=assignment.get("contact_email", ""))
 
         with st.container(horizontal=True):
             submitted = st.form_submit_button("Spara", type="primary")
@@ -616,7 +689,7 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
             "contact_person": contact_person,
             "contact_phone": contact_phone,
             "contact_email": contact_email,
-            "price": int(price) if price else None,
+            "price": int(price) if price is not None else None,
         }
 
     if populate_clicked:
@@ -698,7 +771,7 @@ def assignment_form(assignment: dict, is_new: bool) -> None:
             "contact_person": contact_person.strip(),
             "contact_phone": contact_phone.strip(),
             "contact_email": contact_email.strip(),
-            "price": int(price) if price else None,
+            "price": int(price) if price is not None else None,
         }
 
         assignments = load_assignments()
@@ -967,8 +1040,13 @@ if ss["selected_id"] and ss["selected_id"] not in by_id:
 col_title, col_actions = st.columns([3, 2], vertical_alignment="bottom")
 col_title.title("Uppdrag")
 with col_actions.container(horizontal=True, horizontal_alignment="right"):
+    if st.button("Importera", icon=":material/upload_file:", help="Importera uppdrag från en Excel-fil"):
+        import_dialog()
     export_slot = st.empty()
     st.button("Nytt uppdrag", icon=":material/add:", type="primary", on_click=_start_create)
+
+if assignments:
+    render_kpis(assignments)
 
 # --- Filter bar ---
 f_search, f_cons, f_period, f_reset = st.columns([4, 3, 3, 1], vertical_alignment="bottom")
@@ -1105,34 +1183,3 @@ if detail_area is not None:
             assignment_form(draft or empty_assignment(), is_new=True)
         elif selected is not None:
             render_detail(selected)
-
-# --- Excel import ---
-# Collapsed expander so it stays out of the way until needed. Importing is
-# append-only and lives under the same Entra-gated UI as the rest of the page.
-st.divider()
-with st.expander("📂 Importera från Excel"):
-    st.caption(
-        "Förväntade kolumner: " + ", ".join(list(EXCEL_COLUMN_MAP.keys()) + [EXCEL_COMMENT_COL]) + "."
-    )
-    uploaded = st.file_uploader("Välj .xlsx-fil", type=["xlsx"], key="import_xlsx")
-    if uploaded is not None:
-        signature = (uploaded.name, uploaded.size)
-        if ss.get("last_imported_signature") == signature:
-            st.info(
-                f"'{uploaded.name}' har redan importerats i denna session. "
-                "Ta bort filen ovan för att importera igen."
-            )
-        else:
-            parsed, warnings = parse_excel(uploaded)
-            for w in warnings:
-                st.warning(w)
-            if parsed:
-                st.write(f"**Förhandsgranskning – {len(parsed)} uppdrag att importera:**")
-                preview = [{COLUMN_LABELS[k]: a[k] for k in LIST_COLUMNS} for a in parsed]
-                st.dataframe(preview, width="stretch", hide_index=True)
-                if st.button(f"Importera {len(parsed)} uppdrag", type="primary", key="confirm_import"):
-                    existing = load_assignments()
-                    save_assignments(existing + parsed)
-                    ss["last_imported_signature"] = signature
-                    flash(f"Importerade {len(parsed)} uppdrag.")
-                    st.rerun()
