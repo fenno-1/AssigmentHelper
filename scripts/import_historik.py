@@ -43,7 +43,6 @@ EMPTY_STATUS = "Förlorad"
 CONSULTANT_CANON = {
     "illia": "Illia Shypko",
     "illia shypko": "Illia Shypko",
-    "manuel": "Manuel Kandala",
     "mia": "Mia Aspberg",
     "mia aspberg": "Mia Aspberg",
     "jonas": "Jonas Åkerfeldt",
