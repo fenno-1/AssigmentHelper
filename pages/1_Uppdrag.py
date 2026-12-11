@@ -826,6 +826,9 @@ def _close_detail() -> None:
 def _start_create() -> None:
     _close_detail()
     st.session_state["creating"] = True
+    # The new record (and its id) must survive reruns: the form is keyed by the
+    # id, so a fresh id per run would orphan the Spara click.
+    st.session_state["form_draft"] = empty_assignment()
 
 
 def _reset_filters() -> None:
@@ -1184,7 +1187,8 @@ with list_area:
 if detail_area is not None:
     with detail_area:
         if ss["creating"]:
-            draft = ss.get("form_draft")
-            assignment_form(draft or empty_assignment(), is_new=True)
+            if not ss.get("form_draft"):
+                ss["form_draft"] = empty_assignment()
+            assignment_form(ss["form_draft"], is_new=True)
         elif selected is not None:
             render_detail(selected)
